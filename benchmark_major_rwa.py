@@ -189,26 +189,27 @@ _LIGHTER_MKT = {}  # symbol -> market_id
 
 
 def load_contract_sizes(log=print):
+    _CT.clear()          # 못 받으면 옛 배수를 쓰지 않음
     log('★계약 크기 불러오는 중 (안 곱하면 okx 100배 · kucoin 1000배 · mexc 10000배 어긋난다)')
     try:
         d = S.get('https://www.okx.com/api/v5/public/instruments',
                   params={'instType': 'SWAP'}, timeout=20).json()['data']
         for i in d:
-            _CT[('okx', i['instId'])] = float(i.get('ctVal') or 1) * float(i.get('ctMult') or 1)
+            _CT[('okx', i['instId'])] = float(i.get('ctVal') or 0) * float(i.get('ctMult') or 1)
         log('   okx    %d개' % sum(1 for k in _CT if k[0] == 'okx'))
     except Exception as e:
         log('   okx    ★실패 %s — 계산이 틀어지므로 okx 를 뺀다' % e)
     try:
         d = S.get('https://api-futures.kucoin.com/api/v1/contracts/active', timeout=20).json()['data']
         for i in d:
-            _CT[('kucoin', i['symbol'])] = float(i.get('multiplier') or 1)
+            _CT[('kucoin', i['symbol'])] = float(i.get('multiplier') or 0)
         log('   kucoin %d개' % sum(1 for k in _CT if k[0] == 'kucoin'))
     except Exception as e:
         log('   kucoin ★실패 %s' % e)
     try:
         d = S.get('https://contract.mexc.com/api/v1/contract/detail', timeout=20).json()['data']
         for i in d:
-            _CT[('mexc', i['symbol'])] = float(i.get('contractSize') or 1)
+            _CT[('mexc', i['symbol'])] = float(i.get('contractSize') or 0)
         log('   mexc   %d개' % sum(1 for k in _CT if k[0] == 'mexc'))
     except Exception as e:
         log('   mexc   ★실패 %s' % e)
@@ -223,7 +224,14 @@ def load_contract_sizes(log=print):
 
 
 def ct(venue, symbol):
-    return _CT.get((venue, symbol), 1.0)
+    if venue not in ('okx', 'mexc', 'kucoin'):
+        return 1.0
+    v = _CT.get((venue, symbol))
+    if v is None and any(k[0] == venue for k in _CT):
+        raise LookupError('not_listed')      # 목록은 받았는데 그 종목이 없음 = 미상장(no_book)
+    if v is None or not 0 < v < float('inf'):   # 배수를 모르면 1로 치지 않고 api_fail 로 남김(#194 F85)
+        raise ValueError('contract_size_missing_or_invalid')
+    return v
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -525,6 +533,8 @@ def fetch_all(coin, venues):
             v = fut[f]
             try:
                 out[v] = f.result()
+            except (ValueError, OSError):      # 배수 모름·통신 끊김 = 호출 실패(미상장 아님)
+                out[v] = {'fail': True}
             except Exception:
                 out[v] = None
             out['_t_%s' % v] = round((time.time() - t0) * 1000)
@@ -532,6 +542,8 @@ def fetch_all(coin, venues):
     if 'hyperliquid' in venues:
         try:
             out['hyperliquid_raw'] = book_hyperliquid(coin, nsig=None)
+        except (ValueError, OSError):
+            out['hyperliquid_raw'] = {'fail': True}
         except Exception:
             out['hyperliquid_raw'] = None
     return out
@@ -714,5 +726,38 @@ def main():
     write_excel(df, 'liquidity_%s.xlsx' % stamp)
 
 
+def selftest():
+    """계약 배수를 못 받은 거래소는 부풀린 값이 아니라 api_fail 로 남는가(#194 F85). 네트워크 안 씀."""
+    from unittest.mock import Mock, patch
+    def status():
+        rows = run_round({'MAJOR': ['BTC']}, venues=['okx', 'mexc', 'kucoin'], sizes=[100], pace=0, log=lambda *a: None)
+        assert rows and all(r['slippage_bps'] is None for r in rows), rows
+        return {r['status'] for r in rows}
+    with patch.dict(_CT, {}, clear=True), patch.object(S, 'get', side_effect=AssertionError('network forbidden')) as network:
+        assert ct('binance', 'BTCUSDT') == 1.0
+        assert status() == {'api_fail'}                 # 목록을 통째로 못 받음
+        for bad in (0, -1, float('nan'), float('inf')):
+            _CT.update({(v, sym(v, 'BTC')): bad for v in ('okx', 'mexc', 'kucoin')})
+            assert status() == {'api_fail'}, bad
+        _CT.clear(); _CT.update({(v, 'OTHER'): 1.0 for v in ('okx', 'mexc', 'kucoin')})
+        assert status() == {'no_book'}                  # 목록에 없는 종목 = 미상장
+        network.assert_not_called()
+        _CT.update({(v, sym(v, 'BTC')): 0.01 for v in ('okx', 'mexc', 'kucoin')})
+        assert ct('okx', sym('okx', 'BTC')) == 0.01
+        network.side_effect = OSError('offline')
+        assert status() == {'api_fail'}                 # 통신 끊김은 미상장이 아님
+    with patch.dict(_CT, {('okx', 'old'): 1}, clear=True), patch.object(S, 'get', side_effect=OSError('offline')):
+        load_contract_sizes(log=lambda *a: None)
+        assert not _CT                                  # 옛 배수를 쓰지 않음
+    r = Mock(); r.json.return_value = {'data': [{'instId': 'm', 'symbol': 'm'}]}
+    with patch.dict(_CT, {}, clear=True), patch.object(S, 'get', return_value=r):
+        load_contract_sizes(log=lambda *a: None)
+        assert len(_CT) == 3 and not any(_CT.values())  # 배수 칸이 없으면 1 이 아니라 0
+    print('F85 selftest OK')
+
+
 if __name__ == '__main__':
+    if '--selftest' in sys.argv:
+        selftest()
+        sys.exit(0)
     main()
